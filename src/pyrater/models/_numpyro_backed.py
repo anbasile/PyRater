@@ -154,6 +154,19 @@ def map_loss_converged(
     return bool(abs(last - before) <= rtol * max(abs(last), np.finfo(np.float64).tiny))
 
 
+def default_chain_method(chains: int) -> str:
+    """`"parallel"` when JAX has a device for every chain, else `"sequential"`.
+
+    A NUTS step on CPU is a small computation that keeps one or two cores
+    busy, so sequential chains leave most of a machine idle. On CPU, JAX has
+    one device unless told otherwise before it starts, e.g. with
+    `numpyro.set_host_device_count(8)`.
+    """
+    import jax
+
+    return "parallel" if chains > 1 and jax.local_device_count() >= chains else "sequential"
+
+
 class NumpyroBackedModel(PyRaterModel):
     """A `PyRaterModel` whose posterior comes from NumPyro.
 
@@ -181,6 +194,10 @@ class NumpyroBackedModel(PyRaterModel):
             before fitting and after a NUTS fit.
         map_converged_: Whether that loss had flattened out by the last step
             (see :func:`map_loss_converged`); `None` whenever `map_losses_` is.
+        chain_method_: How the chains of the last NUTS fit ran: `"parallel"`
+            (one JAX device each) or `"sequential"`; `None` after a MAP fit.
+            The two give the same posterior but not the same draws for a
+            seed, so a fit is repeated exactly only with the same method.
     """
 
     requires_annotator_dim: ClassVar[bool] = True
@@ -194,6 +211,7 @@ class NumpyroBackedModel(PyRaterModel):
     seed_: int | None = None
     map_losses_: npt.NDArray[np.float64] | None = None
     map_converged_: bool | None = None
+    chain_method_: str | None = None
 
     # Deliberately narrower than `PyRaterModel.fit`, which takes `**cmdstanpy_kwargs`:
     # every argument is named, so a misspelt one is a `TypeError`, not a no-op.
@@ -334,6 +352,7 @@ class NumpyroBackedModel(PyRaterModel):
         self.seed_ = seed
         self.map_losses_ = None
         self.map_converged_ = None
+        self.chain_method_ = None
 
         super().fit(
             data,
@@ -583,12 +602,15 @@ class NumpyroBackedModel(PyRaterModel):
         """NUTS draws and per-draw sampler statistics, both (chains, draws, ...)."""
         from numpyro.infer import MCMC, NUTS, init_to_median
 
+        options = {"chain_method": default_chain_method(chains), "progress_bar": False}
+        options.update(mcmc_kwargs)
+        self.chain_method_ = options["chain_method"]
         mcmc = MCMC(
             NUTS(model, init_strategy=init_to_median),
             num_warmup=warmup,
             num_samples=iters,
             num_chains=chains,
-            **{"chain_method": "sequential", "progress_bar": False, **mcmc_kwargs},
+            **options,
         )
         # Recording these does not touch the sampler's state or its draws.
         mcmc.run(key, extra_fields=(*_SAMPLE_STATS, "potential_energy"))
