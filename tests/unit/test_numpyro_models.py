@@ -20,6 +20,7 @@ from pyrater.diagnostics.convergence import check_convergence  # noqa: E402
 from pyrater.exceptions import ConvergenceWarning  # noqa: E402
 from pyrater.models._numpyro_backed import (  # noqa: E402
     NumpyroBackedModel,
+    default_chain_method,
     dense_votes,
     map_loss_converged,
 )
@@ -554,3 +555,30 @@ class TestSixtyFourBitFlag:
         with pytest.raises(ValueError, match="needs `groups`"):
             _get("np_nested").fit(data, method="map")
         assert bool(jax.config.read("jax_enable_x64")) is before
+
+
+class TestChainMethod:
+    def test_parallel_only_with_a_device_per_chain(self, monkeypatch) -> None:
+        monkeypatch.setattr(jax, "local_device_count", lambda: 4)
+        assert default_chain_method(4) == "parallel"
+        assert default_chain_method(5) == "sequential"
+        assert default_chain_method(1) == "sequential"
+        monkeypatch.setattr(jax, "local_device_count", lambda: 1)
+        assert default_chain_method(2) == "sequential"
+
+    def test_the_fit_records_the_method_and_mcmc_kwargs_override(self) -> None:
+        data, _, _ = _simulate(n_items=60, n_annotators=4)
+        model = PyRaterModel.get("np_d&s").fit(
+            data,
+            method="nuts",
+            chains=2,
+            warmup=20,
+            iters=20,
+            seed=0,
+            check_rhat=False,
+            mcmc_kwargs={"chain_method": "vectorized"},
+        )
+        assert isinstance(model, NumpyroBackedModel)
+        assert model.chain_method_ == "vectorized"
+        model.fit(data, method="map", seed=0, check_rhat=False)
+        assert model.chain_method_ is None
