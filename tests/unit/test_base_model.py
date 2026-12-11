@@ -1,5 +1,5 @@
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from typing import Any, ClassVar
 
 import arviz as az
@@ -11,6 +11,7 @@ import pytest
 from pyrater.data.annotation_data import AnnotationData
 from pyrater.diagnostics.convergence import ConvergenceReport
 from pyrater.exceptions import ConvergenceWarning, ModelCapabilityError, NotFittedError
+from pyrater.models import base
 from pyrater.models.base import PyRaterModel
 
 PosteriorBuilder = Callable[..., npt.NDArray[np.float64]]
@@ -356,3 +357,89 @@ class TestConvergenceWiring:
         with warnings.catch_warnings():
             warnings.simplefilter("error", ConvergenceWarning)
             model.fit(toy_data, check_rhat=False)  # must not raise
+
+
+class FakeModelWithDerived(FakeModel):
+    """Declares a derived class-indexed quantity, like `log_q_c` in DS.stan."""
+
+    name = "fake-with-derived"
+    class_indexed_params: ClassVar[dict[str, int]] = {"q_z": 1, "log_q_c": 1}
+    class_valued_params: ClassVar[tuple[str, ...]] = ("z_rep",)
+
+
+class TestConvergenceAfterAlignment:
+    """Issue #3: chains that settled on different, equally valid numberings
+    must not be reported as unconverged once they are aligned."""
+
+    @staticmethod
+    def _swapped_chains(one_hot_posterior: PosteriorBuilder) -> az.InferenceData:
+        labels = np.array([0, 1, 0, 1])
+        chain0 = one_hot_posterior(labels, n_classes=2, n_draws=50, high=0.95)
+        chain1 = chain0[..., ::-1]  # the same fit with classes 0 and 1 swapped
+        q_z = np.stack([chain0, chain1])
+        z_rep = np.stack([np.tile(labels + 1, (50, 1)), np.tile(2 - labels, (50, 1))])
+        return az.from_dict(posterior={"q_z": q_z, "log_q_c": np.log(q_z), "z_rep": z_rep})
+
+    def test_swapped_chains_converge_once_every_output_is_aligned(
+        self, toy_data: AnnotationData, one_hot_posterior: PosteriorBuilder
+    ) -> None:
+        model = FakeModelWithDerived(self._swapped_chains(one_hot_posterior))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ConvergenceWarning)
+            model.fit(toy_data, check_rhat=True)
+        assert model.convergence_ is not None and model.convergence_.ok
+
+    def test_an_undeclared_derived_output_would_still_warn(
+        self, toy_data: AnnotationData, one_hot_posterior: PosteriorBuilder
+    ) -> None:
+        # The bug itself: `log_q_c` left out of the declaration keeps chain 1's
+        # numbering after alignment, and R-hat flags it.
+        model = FakeModel(self._swapped_chains(one_hot_posterior))
+        with pytest.warns(ConvergenceWarning):
+            model.fit(toy_data, check_rhat=True)
+
+
+class TestConvergenceVariableSelection:
+    def test_only_the_selected_variables_decide_convergence(
+        self,
+        toy_data: AnnotationData,
+        confident_idata: az.InferenceData,
+        rng: np.random.Generator,
+    ) -> None:
+        junk = np.stack([rng.normal(0.0, 0.1, size=20), rng.normal(50.0, 0.1, size=20)])
+        idata = az.from_dict(
+            posterior={"q_z": confident_idata["posterior"]["q_z"].to_numpy(), "junk": junk}
+        )
+
+        class OnlyQz(FakeModel):
+            def _convergence_var_names(self) -> list[str] | None:
+                return ["q_z"]
+
+        model = OnlyQz(idata)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", ConvergenceWarning)
+            model.fit(toy_data, check_rhat=True)
+        assert model.convergence_ is not None
+        assert set(model.convergence_.rhat) == {"q_z"}
+
+
+class TestGoldAlignmentSeeding:
+    def test_gold_sample_is_drawn_from_the_fit_seed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        toy_data: AnnotationData,
+        confident_idata: az.InferenceData,
+    ) -> None:
+        drawn: list[float] = []
+        real = base.align_to_gold
+
+        def spy(*args: Any, rng: np.random.Generator, **kwargs: Any) -> Any:
+            drawn.append(float(rng.random()))
+            return real(*args, rng=rng, **kwargs)
+
+        monkeypatch.setattr(base, "align_to_gold", spy)
+        gold: dict[Hashable, Hashable] = {"i0": "yes", "i1": "no"}
+        for seed in (7, 7, 8):
+            FakeModel(confident_idata).fit(toy_data, gold=gold, seed=seed, check_rhat=False)
+        assert drawn[0] == drawn[1]
+        assert drawn[0] != drawn[2]
