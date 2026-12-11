@@ -125,6 +125,7 @@ class PyRaterModel(abc.ABC):
                     # a fit is reproducible from its seed alone.
                     rng=rng if rng is not None else np.random.default_rng(seed),
                 )
+            idata = self._after_alignment(idata, data)
 
         self._idata = idata
 
@@ -167,6 +168,12 @@ class PyRaterModel(abc.ABC):
         models compile+sample; baselines build a synthetic point-mass
         posterior instead."""
         raise NotImplementedError
+
+    def _after_alignment(self, idata: az.InferenceData, data: AnnotationData) -> az.InferenceData:
+        """Called once the class axis is aligned, before the R-hat check: the
+        place to recompute quantities that depend on the class axis but are
+        not themselves in `class_indexed_params`. The default changes nothing."""
+        return idata
 
     # -- shared post-inference computations ------------------------------------
 
