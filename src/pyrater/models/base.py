@@ -24,14 +24,27 @@ M = TypeVar("M", bound="PyRaterModel")
 class PyRaterModel(abc.ABC):
     """Base class and registry for all annotation models.
 
-    Subclasses declare `name` (set automatically by :meth:`register`) and
-    `class_indexed_params` (which posterior parameters are indexed by the
-    latent "true class" axis, and along which axis — used for label-switching
-    correction; empty for models with no such ambiguity, e.g. MACE).
+    Subclasses declare `name` (set automatically by :meth:`register`) and,
+    for label-switching correction, how each posterior variable relates to
+    the latent "true class" numbering:
+
+    * `class_indexed_params`: variables indexed by the true class, and along
+      which axis (after ``chain, draw``). Reordered when classes are relabelled.
+    * `class_valued_params`: variables whose *values* are 1-based true-class
+      numbers, as Stan writes them (e.g. ``z_rep``). Relabelled value by value.
+    * `class_invariant_params`: every other output, unchanged by a relabelling
+      (e.g. ``log_lik``, or a histogram over *observed* classes).
+
+    All three are empty for models with no such ambiguity (e.g. MACE). For a
+    Stan-backed model with label switching the three together must cover
+    every variable its Stan file outputs; a unit test holds them to that, so
+    a variable added to a model cannot silently escape alignment.
     """
 
     name: ClassVar[str]
     class_indexed_params: ClassVar[Mapping[str, int]] = {}
+    class_valued_params: ClassVar[tuple[str, ...]] = ()
+    class_invariant_params: ClassVar[frozenset[str]] = frozenset()
 
     _registry: ClassVar[dict[str, type[PyRaterModel]]] = {}
 
@@ -92,7 +105,9 @@ class PyRaterModel(abc.ABC):
         )
 
         if align and self.class_indexed_params:
-            idata, _ = align_chains(idata, self.class_indexed_params)
+            idata, _ = align_chains(
+                idata, self.class_indexed_params, class_valued_params=self.class_valued_params
+            )
 
             if gold is not None:
                 encoded_gold = AnnotationData._encode_gold(gold, data.item_ids, data.class_labels)
@@ -104,14 +119,19 @@ class PyRaterModel(abc.ABC):
                     self.class_indexed_params,
                     encoded_gold,
                     data.n_classes,
+                    class_valued_params=self.class_valued_params,
                     sample_size_per_class=sample_size_per_class,
-                    rng=rng,
+                    # Seeded from `seed` unless an explicit `rng` is given, so
+                    # a fit is reproducible from its seed alone.
+                    rng=rng if rng is not None else np.random.default_rng(seed),
                 )
 
         self._idata = idata
 
         if check_rhat:
-            self.convergence_ = check_convergence(idata, threshold=rhat_threshold)
+            self.convergence_ = check_convergence(
+                idata, var_names=self._convergence_var_names(), threshold=rhat_threshold
+            )
             if not self.convergence_.ok:
                 warnings.warn(
                     f"{self.name}: R-hat check found parameters above threshold "
@@ -124,6 +144,13 @@ class PyRaterModel(abc.ABC):
             self.convergence_ = None
 
         return self
+
+    def _convergence_var_names(self) -> list[str] | None:
+        """The posterior variables whose R-hat decides convergence; ``None``
+        means all of them. Stan-backed models check only their sampled
+        parameters: derived quantities are functions of those, and posterior
+        predictive draws (``z_rep``) are random by construction."""
+        return None
 
     @abc.abstractmethod
     def _sample(
