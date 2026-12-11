@@ -8,7 +8,7 @@ import arviz as az
 
 from pyrater.data.annotation_data import AnnotationData
 from pyrater.models.base import PyRaterModel
-from pyrater.stan import get_compiled_model
+from pyrater.stan import declared_outputs, get_compiled_model
 
 
 class StanBackedModel(PyRaterModel):
@@ -41,3 +41,6 @@ class StanBackedModel(PyRaterModel):
         )
         result: az.InferenceData = az.from_cmdstanpy(fit)
         return result
+
+    def _convergence_var_names(self) -> list[str] | None:
+        return list(declared_outputs(self.stan_file)["parameters"])

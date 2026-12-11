@@ -23,7 +23,7 @@ for the same reason.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import arviz as az
 import numpy as np
@@ -67,13 +67,21 @@ def match_permutation(inferred: IntArray, reference: IntArray, n_classes: int) -
 
 
 def _apply_permutation(
-    idata: az.InferenceData, class_indexed_params: Mapping[str, int], perm: npt.NDArray[np.int64]
+    idata: az.InferenceData,
+    class_indexed_params: Mapping[str, int],
+    perm: npt.NDArray[np.int64],
+    class_valued_params: Sequence[str] = (),
 ) -> az.InferenceData:
     """Apply `perm` (shape (K,) for a single global perm, or (n_chains, K) for
-    a per-chain one) to every declared class-indexed parameter of the
-    ``posterior`` group, along its declared axis, and return a new
-    InferenceData (the input is left untouched)."""
-    if not class_indexed_params:
+    a per-chain one) to the ``posterior`` group and return a new
+    InferenceData (the input is left untouched).
+
+    Every declared class-indexed parameter is reordered along its declared
+    axis. Every declared class-valued parameter -- one whose *values* are
+    1-based class numbers, as Stan writes them (e.g. ``z_rep``) -- has each
+    value ``k`` replaced by ``perm[k - 1] + 1``.
+    """
+    if not class_indexed_params and not class_valued_params:
         return idata
 
     posterior = idata["posterior"]
@@ -96,6 +104,21 @@ def _apply_permutation(
         # data back to its original coordinate labels.
         new_vars[name] = da.isel({class_dim: indexer}).drop_vars(class_dim, errors="ignore")
 
+    for name in class_valued_params:
+        if name not in new_vars:
+            continue
+        da = new_vars[name]
+        values = da.to_numpy()
+        # CmdStan output can arrive as floats; class numbers index `perm`.
+        index = values.astype(np.int64) - 1
+        if perm.ndim == 1:
+            relabelled = perm[index] + 1
+        else:
+            chain_perm = perm.reshape((perm.shape[0],) + (1,) * (values.ndim - 1) + (-1,))
+            picked = np.take_along_axis(chain_perm, index[..., None], axis=-1)
+            relabelled = picked[..., 0] + 1
+        new_vars[name] = da.copy(data=relabelled.astype(values.dtype))
+
     result = idata.copy()
     setattr(result, "posterior", posterior.assign(new_vars))  # noqa: B010 (see module docstring)
     return result
@@ -105,6 +128,7 @@ def align_chains(
     idata: az.InferenceData,
     class_indexed_params: Mapping[str, int],
     *,
+    class_valued_params: Sequence[str] = (),
     var_name: str = "q_z",
     reference_chain: int = 0,
 ) -> tuple[az.InferenceData, IntArray]:
@@ -133,7 +157,7 @@ def align_chains(
                 chain_labels[chain], chain_labels[reference_chain], n_classes
             )
 
-    aligned = _apply_permutation(idata, class_indexed_params, perm_by_chain)
+    aligned = _apply_permutation(idata, class_indexed_params, perm_by_chain, class_valued_params)
     return aligned, perm_by_chain
 
 
@@ -143,6 +167,7 @@ def align_to_gold(
     gold: Mapping[int, int],
     n_classes: int,
     *,
+    class_valued_params: Sequence[str] = (),
     var_name: str = "q_z",
     sample_size_per_class: int = 5,
     rng: np.random.Generator | None = None,
@@ -182,5 +207,5 @@ def align_to_gold(
     )
 
     perm = match_permutation(predicted, np.asarray(sample_labels, dtype=np.int64), n_classes)
-    aligned = _apply_permutation(idata, class_indexed_params, perm)
+    aligned = _apply_permutation(idata, class_indexed_params, perm, class_valued_params)
     return aligned, perm

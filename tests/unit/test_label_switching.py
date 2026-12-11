@@ -163,3 +163,61 @@ class TestAlignToGold:
         idata = az.from_dict(posterior={"q_z": q_z})
         with pytest.raises(ValueError, match="gold"):
             align_to_gold(idata, class_indexed_params={"q_z": 1}, gold={}, n_classes=3, rng=rng)
+
+
+class TestClassValuedParams:
+    """`z_rep` holds 1-based class numbers drawn per item: its axis is the
+    item, so alignment must relabel its values, not reorder an axis."""
+
+    @staticmethod
+    def _idata_with_z_rep(one_hot_posterior: PosteriorBuilder) -> az.InferenceData:
+        q_z = np.stack(
+            [
+                one_hot_posterior(CHAIN0_LABELS, n_classes=3, n_draws=N_DRAWS),
+                one_hot_posterior(CHAIN1_LABELS, n_classes=3, n_draws=N_DRAWS),
+            ]
+        )
+        z_rep = np.stack(
+            [np.tile(CHAIN0_LABELS + 1, (N_DRAWS, 1)), np.tile(CHAIN1_LABELS + 1, (N_DRAWS, 1))]
+        )  # (chain, draw, item), Stan's 1-based class numbers
+        return az.from_dict(posterior={"q_z": q_z, "z_rep": z_rep})
+
+    def test_align_chains_relabels_each_chain(self, one_hot_posterior: PosteriorBuilder) -> None:
+        idata = self._idata_with_z_rep(one_hot_posterior)
+        aligned, _ = align_chains(idata, {"q_z": 1}, class_valued_params=("z_rep",))
+        z_rep = aligned["posterior"]["z_rep"].to_numpy()
+        np.testing.assert_array_equal(z_rep[1], z_rep[0])
+        np.testing.assert_array_equal(z_rep[0, 0], CHAIN0_LABELS + 1)
+        assert z_rep.dtype == idata["posterior"]["z_rep"].dtype
+
+    def test_align_to_gold_relabels_globally(self, one_hot_posterior: PosteriorBuilder) -> None:
+        idata = self._idata_with_z_rep(one_hot_posterior)
+        aligned, _ = align_chains(idata, {"q_z": 1}, class_valued_params=("z_rep",))
+        # Gold says the true numbering is chain 1's, i.e. SWAP applied to chain 0's.
+        gold = {item: int(label) for item, label in enumerate(CHAIN1_LABELS)}
+        anchored, _ = align_to_gold(
+            aligned, {"q_z": 1}, gold, n_classes=3, class_valued_params=("z_rep",)
+        )
+        z_rep = anchored["posterior"]["z_rep"].to_numpy()
+        np.testing.assert_array_equal(z_rep[0, 0], CHAIN1_LABELS + 1)
+        np.testing.assert_array_equal(z_rep[1, 0], CHAIN1_LABELS + 1)
+
+    def test_values_only_change_when_declared(self, one_hot_posterior: PosteriorBuilder) -> None:
+        idata = self._idata_with_z_rep(one_hot_posterior)
+        aligned, _ = align_chains(idata, {"q_z": 1})
+        np.testing.assert_array_equal(
+            aligned["posterior"]["z_rep"].to_numpy(), idata["posterior"]["z_rep"].to_numpy()
+        )
+
+    def test_float_class_numbers_keep_their_dtype(
+        self, one_hot_posterior: PosteriorBuilder
+    ) -> None:
+        idata = self._idata_with_z_rep(one_hot_posterior)
+        as_float = idata["posterior"]["z_rep"].to_numpy().astype(np.float64)
+        idata = az.from_dict(
+            posterior={"q_z": idata["posterior"]["q_z"].to_numpy(), "z_rep": as_float}
+        )
+        aligned, _ = align_chains(idata, {"q_z": 1}, class_valued_params=("z_rep",))
+        z_rep = aligned["posterior"]["z_rep"].to_numpy()
+        assert z_rep.dtype == np.float64
+        np.testing.assert_array_equal(z_rep[1], z_rep[0])

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp
 
+from pyrater.models._stan_backed import StanBackedModel
 from pyrater.models.base import PyRaterModel
 from pyrater.models.dawid_skene import DawidSkeneModel
 from pyrater.models.hier_dawid_skene import HierDawidSkeneModel
@@ -12,6 +13,7 @@ from pyrater.models.item_difficulty import ItemDifficultyModel
 from pyrater.models.logistic_random_effects import LogisticRandomEffectsModel
 from pyrater.models.mace import MaceModel
 from pyrater.models.multinomial import MultinomialModel
+from pyrater.stan import declared_outputs
 
 
 def _strip_comments(source: str) -> str:
@@ -69,44 +71,99 @@ class TestRequiresAnnotatorDim:
         assert LogisticRandomEffectsModel.requires_annotator_dim is True
 
 
+LABEL_SWITCHING_MODELS = [
+    DawidSkeneModel,
+    MultinomialModel,
+    HierDawidSkeneModel,
+    ItemDifficultyModel,
+    LogisticRandomEffectsModel,
+]
+
+
+def _all_outputs(stan_file: str) -> dict[str, list[str]]:
+    return {
+        name: dims for block in declared_outputs(stan_file).values() for name, dims in block.items()
+    }
+
+
+class TestDeclaredOutputs:
+    def test_reads_every_block_with_dims_outermost_first(self) -> None:
+        assert declared_outputs("DS.stan") == {
+            "parameters": {"pi": ["K"], "beta": ["J", "K", "K"]},
+            "transformed parameters": {
+                "log_q_c": ["I", "K"],
+                "log_pi": ["K"],
+                "log_beta": ["J", "K", "K"],
+            },
+            "generated quantities": {
+                "q_z": ["I", "K"],
+                "log_lik": ["I"],
+                "z_rep": ["I"],
+                "rep_vote_hist": ["K", "R_max_ppc + 1"],
+            },
+        }
+
+    def test_leaves_out_locals_in_nested_scopes(self) -> None:
+        # DS.stan declares `rep_counts` and `y_rep_n` inside a `{ ... }` scope
+        # of `generated quantities`; CmdStan does not write them out.
+        outputs = _all_outputs("DS.stan")
+        assert "rep_counts" not in outputs
+        assert "y_rep_n" not in outputs
+
+
 class TestClassIndexedParams:
-    def test_dawid_skene(self) -> None:
-        assert DawidSkeneModel.class_indexed_params == {"pi": 0, "beta": 1, "q_z": 1}
+    """Label switching relabels the latent true class; every output of a
+    model with that ambiguity must be declared as reordered (indexed by the
+    true class), relabelled (valued in it) or invariant. An output left out
+    keeps each chain's own numbering after alignment and inflates R-hat."""
 
     def test_mace_has_no_label_switching_risk(self) -> None:
         assert MaceModel.class_indexed_params == {}
 
-    def test_multinomial(self) -> None:
-        assert MultinomialModel.class_indexed_params == {"pi": 0, "zeta": 0, "q_z": 1}
+    @pytest.mark.parametrize("cls", LABEL_SWITCHING_MODELS, ids=lambda c: c.stan_file)
+    def test_every_output_is_declared_exactly_once(self, cls: type[StanBackedModel]) -> None:
+        indexed = set(cls.class_indexed_params)
+        valued = set(cls.class_valued_params)
+        invariant = set(cls.class_invariant_params)
+        assert not indexed & valued
+        assert not indexed & invariant
+        assert not valued & invariant
+        assert indexed | valued | invariant == set(_all_outputs(cls.stan_file))
 
-    def test_hier_dawid_skene(self) -> None:
-        assert HierDawidSkeneModel.class_indexed_params == {
-            "pi": 0,
-            "zeta": 0,
-            "Omega": 0,
-            "beta_raw": 1,
-            "beta_norm": 1,
-            "q_z": 1,
-        }
+    @pytest.mark.parametrize("cls", LABEL_SWITCHING_MODELS, ids=lambda c: c.stan_file)
+    def test_declared_axis_is_a_class_dimension(self, cls: type[StanBackedModel]) -> None:
+        outputs = _all_outputs(cls.stan_file)
+        for name, axis in cls.class_indexed_params.items():
+            assert outputs[name][axis] == "K", f"{name}: axis {axis} of {outputs[name]}"
 
-    def test_item_difficulty_excludes_theta_raw(self) -> None:
-        params = ItemDifficultyModel.class_indexed_params
-        assert params == {"pi": 0, "eta": 0, "Chi": 0, "theta_norm": 1, "q_z": 1}
-        assert "theta_raw" not in params
+    @pytest.mark.parametrize("cls", LABEL_SWITCHING_MODELS, ids=lambda c: c.stan_file)
+    def test_z_rep_is_relabelled_by_value(self, cls: type[StanBackedModel]) -> None:
+        assert cls.class_valued_params == ("z_rep",)
 
-    def test_logistic_random_effects_excludes_theta_raw(self) -> None:
-        params = LogisticRandomEffectsModel.class_indexed_params
-        assert params == {
-            "pi": 0,
-            "zeta": 0,
-            "Omega": 0,
-            "Chi": 0,
-            "beta_raw": 1,
-            "beta_norm": 1,
-            "theta_norm": 1,
-            "q_z": 1,
-        }
-        assert "theta_raw" not in params
+    @pytest.mark.parametrize("cls", [ItemDifficultyModel, LogisticRandomEffectsModel])
+    def test_theta_raw_is_not_permuted(self, cls: type[StanBackedModel]) -> None:
+        assert "theta_raw" not in cls.class_indexed_params
+        assert "theta_raw" in cls.class_invariant_params
+
+    def test_observed_class_histogram_is_not_permuted(self) -> None:
+        # rep_vote_hist[k, c] counts items where *observed* class k drew c
+        # replicated votes: anchored to the data, not to the latent numbering.
+        assert "rep_vote_hist" in DawidSkeneModel.class_invariant_params
+
+
+class TestConvergenceVariables:
+    @pytest.mark.parametrize(
+        ("cls", "expected"),
+        [
+            (DawidSkeneModel, ["pi", "beta"]),
+            (MaceModel, ["epsilon", "theta"]),
+            (HierDawidSkeneModel, ["pi", "beta_raw", "zeta", "Omega"]),
+        ],
+    )
+    def test_r_hat_is_checked_on_sampled_parameters_only(
+        self, cls: type[StanBackedModel], expected: list[str]
+    ) -> None:
+        assert cls()._convergence_var_names() == expected
 
 
 class TestNativeDifficultyFromThetaNorm:
